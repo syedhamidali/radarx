@@ -16,8 +16,8 @@ import numpy as np
 
 BUCKET = "unidata-nexrad-level2"
 
-#: No-data floors of the NEXRAD moments as decoded by xradar: values at or
-#: below these are flags (below threshold, range folded), not data.
+#: Historical physical-value thresholds for mask_nodata and for legacy
+#: sweeps whose raw-code scaling cannot be recovered.
 NODATA = {"DBZH": -32.0, "VRADH": -63.9, "ZDR": -12.9, "RHOHV": 0.21, "PHIDP": -0.1}
 
 _KEY = re.compile(
@@ -121,10 +121,48 @@ def sweep_headers(path):
 
 
 def mask_nodata(ds):
-    """Set the NEXRAD no-data codes of the moments in a sweep to NaN."""
+    """Apply the fixed legacy moment thresholds to a sweep."""
     for name, floor in NODATA.items():
         if name in ds:
             ds[name] = ds[name].where(ds[name] > floor)
+    return ds
+
+
+def _legacy_code_cutoff(arr, floor):
+    """Translate the midpoint between raw NEXRAD moment codes 1 and 2."""
+    enc = arr.encoding
+    try:
+        if np.dtype(enc["dtype"]).kind != "u" or arr.dtype.kind != "f":
+            return floor
+        values = [np.asarray(enc[key]) for key in ("scale_factor", "add_offset")]
+        if any(value.ndim or value.dtype.kind not in "fiu" for value in values):
+            return floor
+        scale, offset = map(float, values)
+        if not (np.isfinite(scale) and np.isfinite(offset) and scale > 0):
+            return floor
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            one, mid, two = np.asarray(
+                [offset + scale, offset + 1.5 * scale, offset + 2 * scale],
+                dtype=arr.dtype,
+            )
+        if np.isfinite(two) and one < mid < two:
+            return mid
+    except (KeyError, ValueError, TypeError, OverflowError):
+        pass
+    return floor
+
+
+def _mask_decoded_nexrad(ds):
+    # Only used on the default decoded NEXRAD reader, not general datasets.
+    for name, floor in NODATA.items():
+        if name not in ds:
+            continue
+        arr = ds[name]
+        fill = np.asarray(arr.encoding.get("_FillValue"))
+        # The native reader has already masked raw zero and range folded codes.
+        if fill.ndim == 0 and fill.dtype.kind in "fiu" and fill == 0:
+            continue
+        ds[name] = arr.where(arr > _legacy_code_cutoff(arr, floor))
     return ds
 
 
@@ -133,10 +171,11 @@ def read_volume(path, max_elevation=None):
     Read a NEXRAD Level II volume for radarx.
 
     Only sweeps up to ``max_elevation`` (degrees) are read. Every sweep gets
-    its Nyquist velocity (from the Message 31 radial headers) as the
-    ``nyquist_velocity`` coordinate, and the no-data codes of ``DBZH``,
-    ``VRADH``, ``ZDR``, ``RHOHV`` and ``PHIDP`` (:data:`NODATA`) are set to
-    NaN.
+    a ``nyquist_velocity`` coordinate from decoded sweep metadata when
+    available, otherwise from its Message 31 radial header. Missing codes
+    of ``DBZH``, ``VRADH``, ``ZDR``, ``RHOHV`` and ``PHIDP`` are masked
+    using decoder metadata where available (see :data:`NODATA` for the
+    legacy fallback).
 
     Returns
     -------
@@ -161,7 +200,11 @@ def read_volume(path, max_elevation=None):
             continue
         i = int(name.split("_")[1])
         ds = dtree[name].to_dataset(inherit=False).load()
-        ds = mask_nodata(ds).assign_coords(nyquist_velocity=np.float64(headers[i][1]))
+        ds = _mask_decoded_nexrad(ds)
+        if "nyquist_velocity" in ds.variables:
+            ds = ds.set_coords("nyquist_velocity")
+        else:
+            ds = ds.assign_coords(nyquist_velocity=np.float64(headers[i][1]))
         nodes[name] = ds
     return xr.DataTree.from_dict(nodes)
 
